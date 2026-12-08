@@ -1,0 +1,115 @@
+name: Preview Stills Petrock (3D Shorts)
+
+on:
+  workflow_dispatch:
+    inputs:
+      look:
+        description: "Light tier (lite = fast premium, full = face shading + brush ink)"
+        required: true
+        type: choice
+        options:
+          - full
+          - lite
+        default: full
+      composition:
+        description: "Composition (Preview = 540x960 fast, Video = 1080x1920)"
+        required: true
+        type: choice
+        options:
+          - Preview
+          - Video
+        default: Preview
+
+permissions:
+  contents: write
+
+jobs:
+  stills:
+    name: Gates & 16-Beat Preview Stills
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: petrock/package-lock.json
+
+      - name: Install system libraries for Chrome + WebGL + ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends \
+            fonts-liberation libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+            libdrm2 libgbm1 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+            libxrandr2 libpango-1.0-0 libcairo2 || true
+
+      - name: Install dependencies
+        working-directory: petrock
+        run: npm ci
+
+      - name: Run engine hard gates (logic + framing)
+        working-directory: petrock
+        run: npx tsx --tsconfig src/videos/07_petrock/tsconfig.json src/engine/check/gates.ts
+
+      - name: Ensure Remotion headless Chrome
+        working-directory: petrock
+        run: npx remotion browser ensure
+
+      - name: Render 16 beat stills
+        working-directory: petrock
+        env:
+          VIDEO: "07_petrock"
+          REMOTION_LOOK: ${{ github.event.inputs.look || 'full' }}
+        run: |
+          mkdir -p out/stills
+          npx remotion bundle src/index.ts --out-dir=out/bundle
+          # One representative frame per beat (total 2764 frames @30fps)
+          FRAMES=(
+            "01_hook:24"
+            "02_complain:300"
+            "03_joke:470"
+            "04_idea:600"
+            "05_laugh:810"
+            "06_buy:990"
+            "07_box:1130"
+            "08_manual:1360"
+            "09_trick:1560"
+            "10_price:1720"
+            "11_doubt:1800"
+            "12_boom:1920"
+            "13_million:2090"
+            "14_rich:2270"
+            "15_secret:2440"
+            "16_end:2750"
+          )
+          COMP="${{ github.event.inputs.composition || 'Preview' }}"
+          for item in "${FRAMES[@]}"; do
+            NAME="${item%%:*}"
+            FR="${item##*:}"
+            echo "=== Rendering $NAME (frame $FR) ==="
+            npx remotion still out/bundle "$COMP" "out/stills/${NAME}_f${FR}.png" \
+              --frame="$FR" \
+              --gl=swangle \
+              --props='{"voice":false}'
+          done
+          ffmpeg -y -pattern_type glob -i "out/stills/*.png" \
+            -filter_complex "scale=270:480,tile=4x4:padding=6:margin=6:color=0x181820" \
+            out/stills/contact_sheet.jpg
+
+      # No Actions artifacts: they share the 500 MB storage quota. Publish straight to a Release.
+      - name: Publish contact sheet to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOOK: ${{ github.event.inputs.look || 'full' }}
+          COMP: ${{ github.event.inputs.composition || 'Preview' }}
+        run: |
+          TAG="petrock-preview-${LOOK}-${COMP}-run-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" petrock/out/stills/contact_sheet.jpg \
+            --title "Pet Rock preview stills (${LOOK} / ${COMP}, run #${GITHUB_RUN_NUMBER})" \
+            --notes "16-beat contact sheet, 4x4. Individual stills are inside the workflow run log/artifacts-free build."

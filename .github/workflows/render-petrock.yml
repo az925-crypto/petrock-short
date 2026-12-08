@@ -1,0 +1,182 @@
+name: Render Petrock 3D Short (Parallel Shards)
+
+on:
+  workflow_dispatch:
+    inputs:
+      look:
+        description: "Light tier (full = face shading + brush ink, lite = soft premium)"
+        required: true
+        type: choice
+        options:
+          - full
+          - lite
+        default: full
+      composition:
+        description: "Composition (Video = 1080x1920 HD, Preview = 540x960 fast)"
+        required: true
+        type: choice
+        options:
+          - Video
+          - Preview
+        default: Video
+
+permissions:
+  contents: write
+
+concurrency:
+  group: render-petrock-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gates:
+    name: Validate Hard Gates (Logic + Framing)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: petrock/package-lock.json
+      - working-directory: petrock
+        run: npm ci
+      - working-directory: petrock
+        run: npx tsx --tsconfig src/videos/07_petrock/tsconfig.json src/engine/check/gates.ts
+      - name: Create draft release for shard transfer (no artifacts)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="petrock-build-${{ github.run_id }}"
+          gh release create "$TAG" --draft \
+            --title "Pet Rock build ${{ github.run_id }}" \
+            --notes "Intermediate shards for this run; removed after the final merge."
+
+  render-shard:
+    name: Render Shard ${{ matrix.shard }}/8
+    needs: gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: petrock/package-lock.json
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            fonts-liberation libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+            libdrm2 libgbm1 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+            libxrandr2 libasound2 libpango-1.0-0 libcairo2 || true
+
+      - working-directory: petrock
+        run: npm ci
+
+      - working-directory: petrock
+        run: npx remotion browser ensure
+
+      - name: Render frame range for shard ${{ matrix.shard }}
+        working-directory: petrock
+        env:
+          VIDEO: "07_petrock"
+          REMOTION_LOOK: ${{ github.event.inputs.look || 'full' }}
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: "8"
+          TOTAL_FRAMES: "2764"
+        run: |
+          mkdir -p out/shards
+          CHUNK=$(( (TOTAL_FRAMES + TOTAL_SHARDS - 1) / TOTAL_SHARDS ))
+          START=$(( SHARD * CHUNK ))
+          END=$(( START + CHUNK - 1 ))
+          if [ "$END" -ge "$TOTAL_FRAMES" ]; then
+            END=$(( TOTAL_FRAMES - 1 ))
+          fi
+          echo "Rendering shard $SHARD: frames ${START}-${END} (of ${TOTAL_FRAMES})"
+          COMP="${{ github.event.inputs.composition || 'Video' }}"
+          npx remotion render src/index.ts "$COMP" "out/shards/part_${SHARD}.mp4" \
+            --frames="${START}-${END}" \
+            --gl=swangle \
+            --codec=h264 \
+            --crf=18 \
+            --pixel-format=yuv420p \
+            --color-space=bt709 \
+            --concurrency=2 \
+            --muted \
+            --props='{"voice":false}'
+
+      - name: Upload shard ${{ matrix.shard }} to draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="petrock-build-${{ github.run_id }}"
+          gh release upload "$TAG" "petrock/out/shards/part_${{ matrix.shard }}.mp4" --clobber
+
+  merge:
+    name: Stitch Shards + Mux Audio & Publish Release
+    needs: render-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download shards from draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p shards
+          gh release download "petrock-build-${{ github.run_id }}" -D shards -p 'part_*.mp4'
+          ls -la shards
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Concat video shards and mux voiceover audio
+        run: |
+          mkdir -p out
+          ls -la shards
+          > concat.txt
+          for i in 0 1 2 3 4 5 6 7; do
+            echo "file '$PWD/shards/part_${i}.mp4'" >> concat.txt
+          done
+          LOOK="${{ github.event.inputs.look || 'full' }}"
+          COMP="${{ github.event.inputs.composition || 'Video' }}"
+          OUT="out/petrock-gary-dahl-1975-${LOOK}-${COMP}.mp4"
+          ffmpeg -y -f concat -safe 0 -i concat.txt -i petrock/public/petrock/master.mp3 \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a aac -b:a 192k -movflags +faststart -shortest \
+            "$OUT"
+          ls -lh "$OUT"
+          echo "OUT_FILE=$OUT" >> $GITHUB_ENV
+
+      - name: Upload final MP4 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: petrock-gary-dahl-1975-${{ github.event.inputs.look || 'full' }}-${{ github.run_number }}
+          path: ${{ env.OUT_FILE }}
+          retention-days: 14
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LOOK="${{ github.event.inputs.look || 'full' }}"
+          COMP="${{ github.event.inputs.composition || 'Video' }}"
+          TAG="petrock-${LOOK}-${COMP}-run-${{ github.run_number }}"
+          gh release create "$TAG" "$OUT_FILE" \
+            --title "Pet Rock Gary Dahl 1975 (${LOOK} / ${COMP}, Run #${{ github.run_number }})" \
+            --notes "3D animated short (Three.js + Remotion, 1080x1920 @ 30fps, 92s) — rendered via parallel 8-shard GitHub Actions."
+
+      - name: Remove draft shard release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release delete "petrock-build-${{ github.run_id }}" --yes --cleanup-tag
